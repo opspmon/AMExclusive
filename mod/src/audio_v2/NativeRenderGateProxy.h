@@ -69,18 +69,11 @@ public:
     void Remove(NativeRenderGateProxy* proxy) noexcept;
     void DetachAll() noexcept;
     void EnableShadowAll() noexcept;
-    void InvalidateAndDetachAll() noexcept;
 
 private:
     std::mutex mutex_;
     std::vector<NativeRenderGateProxy*> proxies_;
 };
-
-// Invalidate all live client proxies whose mode differs from targetExclusive
-// (Shared -> Exclusive or Exclusive -> Shared) so Apple Music immediately
-// rebuilds its IAudioClient on the new output path without needing a restart
-// or manual seek.
-void InvalidateNativeClientsForModeSwitch(bool targetExclusive) noexcept;
 
 class NativeRenderGateProxy final : public IAudioRenderClient {
 public:
@@ -128,37 +121,33 @@ public:
         bool shadow = false;
         {
             std::lock_guard lock(innerMutex_);
-            if (invalidated_) {
-                result = AUDCLNT_E_DEVICE_INVALIDATED;
-            } else {
-                shadow = shadowMode_ || handoffPending_;
-                if (shadow) {
-                    const auto bytesPerFrame = std::max<UINT32>(1u, bytesPerFrame_);
-                    const bool fits = frames <= shadowBuffer_.size() / bytesPerFrame;
-                    if (!data) {
-                        result = E_POINTER;
-                    } else if (shadowAcquired_ || nativeBufferInFlight_) {
-                        result = AUDCLNT_E_OUT_OF_ORDER;
-                    } else if (!fits) {
-                        result = AUDCLNT_E_BUFFER_TOO_LARGE;
-                    } else {
-                        result = softwareBuffer_ ? softwareBuffer_->Acquire(this, frames) : S_OK;
-                        if (SUCCEEDED(result) && frames) {
-                            std::memset(shadowBuffer_.data(), 0,
-                                        static_cast<std::size_t>(frames) * bytesPerFrame);
-                            *data = shadowBuffer_.data();
-                            acquiredData_ = *data;
-                            acquiredFrames_ = frames;
-                            shadowAcquired_ = true;
-                        }
-                    }
-                } else if (inner_) {
-                    result = inner_->GetBuffer(frames, data);
-                    if (SUCCEEDED(result) && frames != 0 && data && *data) {
+            shadow = shadowMode_ || handoffPending_;
+            if (shadow) {
+                const auto bytesPerFrame = std::max<UINT32>(1u, bytesPerFrame_);
+                const bool fits = frames <= shadowBuffer_.size() / bytesPerFrame;
+                if (!data) {
+                    result = E_POINTER;
+                } else if (shadowAcquired_ || nativeBufferInFlight_) {
+                    result = AUDCLNT_E_OUT_OF_ORDER;
+                } else if (!fits) {
+                    result = AUDCLNT_E_BUFFER_TOO_LARGE;
+                } else {
+                    result = softwareBuffer_ ? softwareBuffer_->Acquire(this, frames) : S_OK;
+                    if (SUCCEEDED(result) && frames) {
+                        std::memset(shadowBuffer_.data(), 0,
+                                    static_cast<std::size_t>(frames) * bytesPerFrame);
+                        *data = shadowBuffer_.data();
                         acquiredData_ = *data;
                         acquiredFrames_ = frames;
-                        nativeBufferInFlight_ = true;
+                        shadowAcquired_ = true;
                     }
+                }
+            } else if (inner_) {
+                result = inner_->GetBuffer(frames, data);
+                if (SUCCEEDED(result) && frames != 0 && data && *data) {
+                    acquiredData_ = *data;
+                    acquiredFrames_ = frames;
+                    nativeBufferInFlight_ = true;
                 }
             }
         }
@@ -177,42 +166,32 @@ public:
         HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
         {
             std::lock_guard lock(innerMutex_);
-            if (invalidated_ && !nativeBufferInFlight_) {
-                result = AUDCLNT_E_DEVICE_INVALIDATED;
+            shadow = shadowAcquired_ || (shadowMode_ && !nativeBufferInFlight_);
+            if (shadow) {
+                result = softwareBuffer_ ? softwareBuffer_->Commit(this, frames, flags)
+                    : (frames == 0 || (shadowAcquired_ && frames <= acquiredFrames_)
+                        ? S_OK : AUDCLNT_E_OUT_OF_ORDER);
+            } else if (inner_) {
+                if (suppress && acquiredData_ && frames <= acquiredFrames_ &&
+                    bytesPerFrame_ != 0) {
+                    // Keep the real native ownership/padding transition, but prevent
+                    // the native stream from leaking samples after the exclusive
+                    // cutover.  Do not replace the call with a fake ReleaseBuffer.
+                    const auto byteCount = static_cast<std::size_t>(frames) * bytesPerFrame_;
+                    std::memset(acquiredData_, 0, byteCount);
+                }
+                result = inner_->ReleaseBuffer(frames, effectiveFlags);
+                if (SUCCEEDED(result) && nativeBufferInFlight_) {
+                    nativeBufferInFlight_ = false;
+                    drainCv_.notify_all();
+                }
+            }
+            // Failed releases retain the reservation so the caller can retry
+            // or cancel. Clear under the same lock that handoff waits on.
+            if (SUCCEEDED(result)) {
                 acquiredData_ = nullptr;
                 acquiredFrames_ = 0;
                 shadowAcquired_ = false;
-            } else {
-                shadow = shadowAcquired_ || (shadowMode_ && !nativeBufferInFlight_);
-                if (shadow) {
-                    result = softwareBuffer_ ? softwareBuffer_->Commit(this, frames, flags)
-                        : (frames == 0 || (shadowAcquired_ && frames <= acquiredFrames_)
-                            ? S_OK : AUDCLNT_E_OUT_OF_ORDER);
-                } else if (inner_) {
-                    if (suppress && acquiredData_ && frames <= acquiredFrames_ &&
-                        bytesPerFrame_ != 0) {
-                        // Keep the real native ownership/padding transition, but prevent
-                        // the native stream from leaking samples after the exclusive
-                        // cutover.  Do not replace the call with a fake ReleaseBuffer.
-                        const auto byteCount = static_cast<std::size_t>(frames) * bytesPerFrame_;
-                        std::memset(acquiredData_, 0, byteCount);
-                    }
-                    result = inner_->ReleaseBuffer(frames, effectiveFlags);
-                    if (SUCCEEDED(result) && nativeBufferInFlight_) {
-                        nativeBufferInFlight_ = false;
-                        drainCv_.notify_all();
-                    }
-                    if (invalidated_ && SUCCEEDED(result)) {
-                        result = AUDCLNT_E_DEVICE_INVALIDATED;
-                    }
-                }
-                // Failed releases retain the reservation so the caller can retry
-                // or cancel. Clear under the same lock that handoff waits on.
-                if (SUCCEEDED(result) || invalidated_) {
-                    acquiredData_ = nullptr;
-                    acquiredFrames_ = 0;
-                    shadowAcquired_ = false;
-                }
             }
         }
         if (callbacks_.onReleaseBuffer) {
@@ -229,7 +208,6 @@ public:
 
     void DetachInner() noexcept;
     void EnableShadowMode() noexcept;
-    void InvalidateAndDetach() noexcept;
 
 private:
     ~NativeRenderGateProxy() {
@@ -249,7 +227,6 @@ private:
     UINT32 acquiredFrames_{};
     bool shadowMode_{};
     bool handoffPending_{};
-    bool invalidated_{};
     bool shadowAcquired_{};
     bool nativeBufferInFlight_{};
     std::array<BYTE, 256u * 1024u> shadowBuffer_{};
@@ -261,7 +238,19 @@ private:
 class NativeAudioClientProxy final : public IAudioClient3 {
 public:
     NativeAudioClientProxy(IAudioClient* inner, NativeAudioCallbacks callbacks,
-                           std::wstring endpoint, bool exclusiveMode = true);
+                           std::wstring endpoint)
+        : inner_(inner), callbacks_(callbacks), endpoint_(std::move(endpoint)) {
+        if (inner_) {
+            IAudioClient2* client2{};
+            supports2_ = SUCCEEDED(inner_->QueryInterface(
+                __uuidof(IAudioClient2), reinterpret_cast<void**>(&client2)));
+            if (client2) client2->Release();
+            IAudioClient3* client3{};
+            supports3_ = SUCCEEDED(inner_->QueryInterface(
+                __uuidof(IAudioClient3), reinterpret_cast<void**>(&client3)));
+            if (client3) client3->Release();
+        }
+    }
 
     NativeAudioClientProxy(const NativeAudioClientProxy&) = delete;
     NativeAudioClientProxy& operator=(const NativeAudioClientProxy&) = delete;
@@ -269,16 +258,6 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override;
     ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
     ULONG STDMETHODCALLTYPE Release() override;
-    bool TryAddRef() noexcept {
-        ULONG count = references_.load(std::memory_order_acquire);
-        while (count != 0) {
-            if (references_.compare_exchange_weak(
-                    count, count + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     HRESULT STDMETHODCALLTYPE Initialize(AUDCLNT_SHAREMODE shareMode, DWORD flags,
                                          REFERENCE_TIME duration, REFERENCE_TIME periodicity,
@@ -323,14 +302,12 @@ public:
     // service is switched to a bounded no-endpoint pump surface.
     HRESULT PrepareForExclusiveHandoff() noexcept;
     void FinalizeExclusiveHandoff() noexcept;
-    void InvalidateForModeSwitch(bool targetExclusive) noexcept;
 
 private:
     ~NativeAudioClientProxy();
     void Trace(const wchar_t* method, HRESULT result) noexcept;
     void TraceService(REFIID iid, HRESULT result) noexcept;
     IAudioClient2* Inner2() const noexcept;
-    IAudioClient3* Inner3() const noexcept;
     static DWORD WINAPI PumpThreadThunk(void* context) noexcept;
     HRESULT StartPumpThread() noexcept;
     void StopPumpThread() noexcept;
@@ -342,9 +319,6 @@ private:
     std::wstring endpoint_;
     std::shared_ptr<NativeRenderGateState> renderState_ =
         std::make_shared<NativeRenderGateState>();
-    bool exclusiveMode_{true};
-    std::atomic<bool> invalidated_{};
-    std::atomic<HANDLE> passthroughEvent_{};
     bool supports2_{};
     bool supports3_{};
     std::atomic<UINT32> blockAlign_{};

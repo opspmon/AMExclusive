@@ -171,7 +171,7 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
 
             REFERENCE_TIME period = requested;
             bool unsupported = false;
-            constexpr std::uint32_t kMaxDeviceInUseRetries = 2u;
+            constexpr std::uint32_t kMaxDeviceInUseRetries = 3u;
             std::uint32_t deviceInUseRetries = 0u;
             for (std::uint32_t attempt = 0; attempt < attempts;) {
                 HRESULT hr = client_->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE,

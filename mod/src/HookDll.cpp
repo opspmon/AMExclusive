@@ -3554,6 +3554,7 @@ HRESULT STDMETHODCALLTYPE HookV2DeviceActivate(IMMDevice* self, REFIID iid, DWOR
     const auto result = g_v2OriginalDeviceActivate
         ? g_v2OriginalDeviceActivate(self, iid, context, params, object) : E_UNEXPECTED;
     if (FAILED(result) || !object || !*object || ammod::audio_v2::NativeProxyBypassed() ||
+        !g_audioCoreRuntime.UiEnabled() ||
         (iid != __uuidof(IAudioClient) && iid != __uuidof(IAudioClient2) &&
          iid != __uuidof(IAudioClient3))) {
         return result;
@@ -3564,9 +3565,8 @@ HRESULT STDMETHODCALLTYPE HookV2DeviceActivate(IMMDevice* self, REFIID iid, DWOR
     const auto query = returned->QueryInterface(
         __uuidof(IAudioClient), reinterpret_cast<void**>(&client));
     if (FAILED(query) || !client) return result;
-    const bool exclusiveMode = g_audioCoreRuntime.UiEnabled();
     auto* proxy = new (std::nothrow) ammod::audio_v2::NativeAudioClientProxy(
-        client, V2NativeCallbacks(), DeviceId(self), exclusiveMode);
+        client, V2NativeCallbacks(), DeviceId(self));
     if (!proxy) {
         client->Release();
         return result;
@@ -3808,14 +3808,10 @@ DWORD WINAPI PipeClientLoop(void*) {
                 g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
                 g_audioCoreRuntime.SetAllowResampling(incoming.allowResampling != 0);
                 g_audioCoreRuntime.SetOutputOverrides(incoming.outputOverrides);
-                const bool wasRuntimeEnabled = g_audioCoreRuntime.UiEnabled();
-                const bool wasIpcEnabled = g_ipcEnabled.exchange(enabled, std::memory_order_acq_rel);
+                g_ipcEnabled.store(enabled, std::memory_order_release);
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);
                 g_audioCoreRuntime.SetUiEnabled(enabled);
-                if (enabled != wasIpcEnabled || enabled != wasRuntimeEnabled) {
-                    ammod::audio_v2::InvalidateNativeClientsForModeSwitch(enabled);
-                }
                 Log(L"broker status received enabled=" +
                     std::to_wstring(incoming.enabledIntent) + L" state=" +
                     std::to_wstring(static_cast<unsigned>(incoming.state)) +
@@ -3869,7 +3865,6 @@ DWORD WINAPI PipeClientLoop(void*) {
             g_audioCoreRuntime.SetUiEnabled(false);
             if (g_pipe == pipe) g_pipe = INVALID_HANDLE_VALUE;
         }
-        ammod::audio_v2::InvalidateNativeClientsForModeSwitch(false);
         CloseHandle(pipe);
         Log(L"broker IPC disconnected; local runtime retired while broker-owned intent is preserved");
         Sleep(1000);
