@@ -664,10 +664,7 @@ void ApplyStatus(const Controls::ToggleSwitch& toggle) {
         g_programmaticToggleValue.store(desiredOn ? 1 : 0);
         toggle.IsOn(desiredOn);
     }
-    const bool transition = status.state == RuntimeState::Probing ||
-                            status.state == RuntimeState::Initializing ||
-                            status.state == RuntimeState::AlignRetry ||
-                            status.state == RuntimeState::DisablePending;
+    const bool transition = status.state == RuntimeState::DisablePending;
     toggle.IsEnabled(!transition);
     std::wstring presentation;
     if (status.state == RuntimeState::Active) {

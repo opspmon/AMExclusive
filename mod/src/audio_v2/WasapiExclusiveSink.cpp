@@ -171,7 +171,9 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
 
             REFERENCE_TIME period = requested;
             bool unsupported = false;
-            for (std::uint32_t attempt = 0; attempt < attempts; ++attempt) {
+            constexpr std::uint32_t kMaxDeviceInUseRetries = 2u;
+            std::uint32_t deviceInUseRetries = 0u;
+            for (std::uint32_t attempt = 0; attempt < attempts;) {
                 HRESULT hr = client_->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE,
                                                          &waveFormat_.Format, nullptr);
                 if (hr == S_FALSE) hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
@@ -188,6 +190,13 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
                     unsupported = true;
                     break;
                 }
+                if (hr == AUDCLNT_E_DEVICE_IN_USE && deviceInUseRetries < kMaxDeviceInUseRetries) {
+                    ++deviceInUseRetries;
+                    Sleep(200);
+                    hr = ActivateClient();
+                    if (FAILED(hr)) return finish(hr);
+                    continue;
+                }
                 if (hr != AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
                     if (FAILED(hr)) return finish(hr);
                     initialized = true;
@@ -201,6 +210,7 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
                 if (attempt + 1u >= attempts) return finish(AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED);
                 hr = ActivateClient();
                 if (FAILED(hr)) return finish(hr);
+                ++attempt;
             }
             if (unsupported) continue;
         }

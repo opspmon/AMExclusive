@@ -2421,23 +2421,26 @@ AppleOSStatus __cdecl HookV2AudioConverterNew(const AudioStreamBasicDescription*
             L" source{" + AppleFormatText(source) + L"} destination{" +
             AppleFormatText(destination) + L"}");
     }
-    if (result == 0 && converter && *converter && g_audioCoreRuntime.UiEnabled()) {
+    if (result == 0 && converter && *converter) {
+        const bool uiEnabled = g_audioCoreRuntime.UiEnabled();
         ObserveDecodedSourceFormat(source, destination, *converter, _ReturnAddress());
-        (void)CreateV2LocalQueue(*converter, source, destination);
+        if (uiEnabled) (void)CreateV2LocalQueue(*converter, source, destination);
         const auto sourceView = ApplePcmFormatViewFromAsbd(source);
         const auto destinationView = ApplePcmFormatViewFromAsbd(destination);
         g_audioCoreRuntime.OnConverterCreated(
             *converter, sourceView, destinationView, g_threadGraphFormat.observationId);
-        Log(L"v2 AudioConverterNew observed converter=" +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(*converter)) +
-            L" source=" + AppleFormatIdText(source ? source->mFormatID : 0) +
-            L" destination=" + AppleFormatIdText(destination ? destination->mFormatID : 0) +
-            L" observation=" + std::to_wstring(g_threadGraphFormat.observationId) +
-            L" rate=" + std::to_wstring(destinationView.sampleRate) +
-            L" channels=" + std::to_wstring(destinationView.channelsPerFrame) +
-            L" flags=0x" + HResultText(static_cast<HRESULT>(destinationView.formatFlags)).substr(2) +
-            L" bits=" + std::to_wstring(destinationView.bitsPerChannel) +
-            L" registered=" + std::to_wstring(g_audioCoreRuntime.IsConverterRegistered(*converter)));
+        if (uiEnabled) {
+            Log(L"v2 AudioConverterNew observed converter=" +
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(*converter)) +
+                L" source=" + AppleFormatIdText(source ? source->mFormatID : 0) +
+                L" destination=" + AppleFormatIdText(destination ? destination->mFormatID : 0) +
+                L" observation=" + std::to_wstring(g_threadGraphFormat.observationId) +
+                L" rate=" + std::to_wstring(destinationView.sampleRate) +
+                L" channels=" + std::to_wstring(destinationView.channelsPerFrame) +
+                L" flags=0x" + HResultText(static_cast<HRESULT>(destinationView.formatFlags)).substr(2) +
+                L" bits=" + std::to_wstring(destinationView.bitsPerChannel) +
+                L" registered=" + std::to_wstring(g_audioCoreRuntime.IsConverterRegistered(*converter)));
+        }
     }
     return result;
 }
@@ -2460,23 +2463,26 @@ AppleOSStatus __cdecl HookV2AudioConverterNewSpecific(
             L" source{" + AppleFormatText(source) + L"} destination{" +
             AppleFormatText(destination) + L"}");
     }
-    if (result == 0 && converter && *converter && g_audioCoreRuntime.UiEnabled()) {
+    if (result == 0 && converter && *converter) {
+        const bool uiEnabled = g_audioCoreRuntime.UiEnabled();
         ObserveDecodedSourceFormat(source, destination, *converter, _ReturnAddress());
-        (void)CreateV2LocalQueue(*converter, source, destination);
+        if (uiEnabled) (void)CreateV2LocalQueue(*converter, source, destination);
         const auto sourceView = ApplePcmFormatViewFromAsbd(source);
         const auto destinationView = ApplePcmFormatViewFromAsbd(destination);
         g_audioCoreRuntime.OnConverterCreated(
             *converter, sourceView, destinationView, g_threadGraphFormat.observationId);
-        Log(L"v2 AudioConverterNewSpecific observed converter=" +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(*converter)) +
-            L" source=" + AppleFormatIdText(source ? source->mFormatID : 0) +
-            L" destination=" + AppleFormatIdText(destination ? destination->mFormatID : 0) +
-            L" observation=" + std::to_wstring(g_threadGraphFormat.observationId) +
-            L" rate=" + std::to_wstring(destinationView.sampleRate) +
-            L" channels=" + std::to_wstring(destinationView.channelsPerFrame) +
-            L" flags=0x" + HResultText(static_cast<HRESULT>(destinationView.formatFlags)).substr(2) +
-            L" bits=" + std::to_wstring(destinationView.bitsPerChannel) +
-            L" registered=" + std::to_wstring(g_audioCoreRuntime.IsConverterRegistered(*converter)));
+        if (uiEnabled) {
+            Log(L"v2 AudioConverterNewSpecific observed converter=" +
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(*converter)) +
+                L" source=" + AppleFormatIdText(source ? source->mFormatID : 0) +
+                L" destination=" + AppleFormatIdText(destination ? destination->mFormatID : 0) +
+                L" observation=" + std::to_wstring(g_threadGraphFormat.observationId) +
+                L" rate=" + std::to_wstring(destinationView.sampleRate) +
+                L" channels=" + std::to_wstring(destinationView.channelsPerFrame) +
+                L" flags=0x" + HResultText(static_cast<HRESULT>(destinationView.formatFlags)).substr(2) +
+                L" bits=" + std::to_wstring(destinationView.bitsPerChannel) +
+                L" registered=" + std::to_wstring(g_audioCoreRuntime.IsConverterRegistered(*converter)));
+        }
     }
     return result;
 }
@@ -2507,9 +2513,12 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
             L" stack=" +
             CaptureCurrentStackText(2, 6));
     }
-    if (result == 0 && g_audioCoreRuntime.UiEnabled()) {
-        ObserveAudioConverterProperty(L"SetProperty", converter, propertyId, data, dataSize,
-                                      result);
+    if (result == 0) {
+        const bool uiEnabled = g_audioCoreRuntime.UiEnabled();
+        if (uiEnabled) {
+            ObserveAudioConverterProperty(L"SetProperty", converter, propertyId, data, dataSize,
+                                          result);
+        }
         constexpr std::uint32_t decompressionMagicCookie = 0x646D6763; // 'dmgc'
         if (propertyId == decompressionMagicCookie && data && dataSize) {
             std::uint32_t bits{}, channels{}, rate{}, offset{};
@@ -2609,15 +2618,17 @@ AppleOSStatus __cdecl HookV2AudioConverterGetProperty(void* converter,
                 data, dataSize ? *dataSize : 0) + L" stack=" +
             CaptureCurrentStackText(2, 6));
     }
-    if (result == 0 && g_audioCoreRuntime.UiEnabled() && data && dataSize &&
+    if (result == 0 && data && dataSize &&
         *dataSize >= sizeof(AudioStreamBasicDescription) &&
         (propertyId == ammod::apple_private::audio_converter_property::kCurrentInputDescription ||
          propertyId == ammod::apple_private::audio_converter_property::kCurrentOutputDescription)) {
         const auto* format = static_cast<const AudioStreamBasicDescription*>(data);
-        Log(L"v2 AudioConverterGetProperty converter=" +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
-            L" property=" + AppleFormatIdText(propertyId) + L" " +
-            AppleFormatText(format));
+        if (g_audioCoreRuntime.UiEnabled()) {
+            Log(L"v2 AudioConverterGetProperty converter=" +
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
+                L" property=" + AppleFormatIdText(propertyId) + L" " +
+                AppleFormatText(format));
+        }
         if (propertyId == ammod::apple_private::audio_converter_property::kCurrentOutputDescription && format->mFormatID == 0x6C70636D &&
             g_v2OriginalAudioConverterGetProperty) {
             AudioStreamBasicDescription source{};
@@ -2646,7 +2657,8 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
     void* converter, AudioConverterComplexInputDataProcFn inputProc, void* inputUserData,
     std::uint32_t* outputPackets, void* outputData, void* packetDescriptions) {
     if (ammod::ProcessExiting()) return g_v2OriginalAudioConverterFillComplexBuffer ? g_v2OriginalAudioConverterFillComplexBuffer(converter, inputProc, inputUserData, outputPackets, outputData, packetDescriptions) : -1;
-    const bool p0Candidate = g_audioCoreRuntime.IsP0Converter(converter);
+    const bool p0Candidate = g_audioCoreRuntime.UiEnabled() &&
+        g_audioCoreRuntime.IsP0Converter(converter);
     std::unique_lock<std::mutex> p0FillLock;
     if (p0Candidate) {
         p0FillLock = std::unique_lock<std::mutex>(g_p0FillMutex);
@@ -2954,7 +2966,7 @@ AppleOSStatus __cdecl HookV2AudioConverterDispose(void* converter) {
             L" result=" + std::to_wstring(result) + L" stack="+
             CaptureCurrentStackText(2, 8));
     }
-    if (uiEnabled) g_audioCoreRuntime.OnConverterDisposed(converter);
+    g_audioCoreRuntime.OnConverterDisposed(converter);
     if (localQueue) {
         {
             std::lock_guard lock(g_converterProbeMutex);
@@ -2999,7 +3011,7 @@ AppleOSStatus __cdecl HookV2AudioUnitSetProperty(void* unit, std::uint32_t prope
     const auto result = g_v2OriginalAudioUnitSetProperty
         ? g_v2OriginalAudioUnitSetProperty(unit, propertyId, scope, element, data, dataSize)
         : -1;
-    if (result != 0 || !g_audioCoreRuntime.UiEnabled() || propertyId != 8 || scope != 1 ||
+    if (result != 0 || propertyId != 8 || scope != 1 ||
         !data || dataSize < sizeof(AudioStreamBasicDescription)) {
         return result;
     }
@@ -3200,7 +3212,8 @@ AppleOSStatus __cdecl HookV2AudioUnitInitialize(void* unit) {
     if (ammod::ProcessExiting()) return g_v2OriginalAudioUnitInitialize ? g_v2OriginalAudioUnitInitialize(unit) : -1;
     const auto result = g_v2OriginalAudioUnitInitialize
         ? g_v2OriginalAudioUnitInitialize(unit) : -1;
-    if (result == 0 && g_audioCoreRuntime.UiEnabled()) {
+    if (result == 0) {
+        const bool uiEnabled = g_audioCoreRuntime.UiEnabled();
         AudioUnitInputFormatState remembered{};
         const bool hasRemembered = FindAudioUnitInputFormat(unit, remembered) &&
             IsAppleLinearPcm(&remembered.format) &&
@@ -3240,21 +3253,25 @@ AppleOSStatus __cdecl HookV2AudioUnitInitialize(void* unit) {
         if (!advisorySourcePrecision && !candidateConverter && rate != 0 && channels == 2) {
             const bool resolved = g_audioCoreRuntime.ResolveCandidate(
                 rate, channels, resolvedSourceBitDepth, observationId, candidateConverter);
-            Log(L"v2 graph candidate resolution rate=" + std::to_wstring(rate) +
-                L" channels=" + std::to_wstring(channels) + L" sourceBitDepth=" +
-                std::to_wstring(resolvedSourceBitDepth) + L" observation=" +
-                std::to_wstring(observationId) + L" resolved=" + std::to_wstring(resolved) +
-                L" converter=" + std::to_wstring(
-                    reinterpret_cast<std::uintptr_t>(candidateConverter)));
+            if (uiEnabled) {
+                Log(L"v2 graph candidate resolution rate=" + std::to_wstring(rate) +
+                    L" channels=" + std::to_wstring(channels) + L" sourceBitDepth=" +
+                    std::to_wstring(resolvedSourceBitDepth) + L" observation=" +
+                    std::to_wstring(observationId) + L" resolved=" + std::to_wstring(resolved) +
+                    L" converter=" + std::to_wstring(
+                        reinterpret_cast<std::uintptr_t>(candidateConverter)));
+            }
             sourceBitDepth = resolvedSourceBitDepth;
         }
-        Log(L"v2 AudioUnitInitialize unit=" +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(unit)) + L" rate=" +
-            std::to_wstring(rate) + L" sourceBitDepth=" +
-            std::to_wstring(sourceBitDepth) + L" observation=" +
-            std::to_wstring(observationId) + L" crossThread=" +
-            std::to_wstring(hasRemembered && !sameObservedCandidate) + L" qpc=" +
-            std::to_wstring(CurrentQpc()));
+        if (uiEnabled) {
+            Log(L"v2 AudioUnitInitialize unit=" +
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(unit)) + L" rate=" +
+                std::to_wstring(rate) + L" sourceBitDepth=" +
+                std::to_wstring(sourceBitDepth) + L" observation=" +
+                std::to_wstring(observationId) + L" crossThread=" +
+                std::to_wstring(hasRemembered && !sameObservedCandidate) + L" qpc=" +
+                std::to_wstring(CurrentQpc()));
+        }
         g_audioCoreRuntime.OnAudioUnitInitialized(
             unit, candidateConverter, rate, channels, sourceBitDepth, observationId,
             advisorySourcePrecision);
@@ -3537,7 +3554,6 @@ HRESULT STDMETHODCALLTYPE HookV2DeviceActivate(IMMDevice* self, REFIID iid, DWOR
     const auto result = g_v2OriginalDeviceActivate
         ? g_v2OriginalDeviceActivate(self, iid, context, params, object) : E_UNEXPECTED;
     if (FAILED(result) || !object || !*object || ammod::audio_v2::NativeProxyBypassed() ||
-        !g_audioCoreRuntime.UiEnabled() ||
         (iid != __uuidof(IAudioClient) && iid != __uuidof(IAudioClient2) &&
          iid != __uuidof(IAudioClient3))) {
         return result;
@@ -3548,8 +3564,9 @@ HRESULT STDMETHODCALLTYPE HookV2DeviceActivate(IMMDevice* self, REFIID iid, DWOR
     const auto query = returned->QueryInterface(
         __uuidof(IAudioClient), reinterpret_cast<void**>(&client));
     if (FAILED(query) || !client) return result;
+    const bool exclusiveMode = g_audioCoreRuntime.UiEnabled();
     auto* proxy = new (std::nothrow) ammod::audio_v2::NativeAudioClientProxy(
-        client, V2NativeCallbacks(), DeviceId(self));
+        client, V2NativeCallbacks(), DeviceId(self), exclusiveMode);
     if (!proxy) {
         client->Release();
         return result;
@@ -3791,10 +3808,14 @@ DWORD WINAPI PipeClientLoop(void*) {
                 g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
                 g_audioCoreRuntime.SetAllowResampling(incoming.allowResampling != 0);
                 g_audioCoreRuntime.SetOutputOverrides(incoming.outputOverrides);
-                g_ipcEnabled.store(enabled, std::memory_order_release);
+                const bool wasRuntimeEnabled = g_audioCoreRuntime.UiEnabled();
+                const bool wasIpcEnabled = g_ipcEnabled.exchange(enabled, std::memory_order_acq_rel);
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);
                 g_audioCoreRuntime.SetUiEnabled(enabled);
+                if (enabled != wasIpcEnabled || enabled != wasRuntimeEnabled) {
+                    ammod::audio_v2::InvalidateNativeClientsForModeSwitch(enabled);
+                }
                 Log(L"broker status received enabled=" +
                     std::to_wstring(incoming.enabledIntent) + L" state=" +
                     std::to_wstring(static_cast<unsigned>(incoming.state)) +
@@ -3848,6 +3869,7 @@ DWORD WINAPI PipeClientLoop(void*) {
             g_audioCoreRuntime.SetUiEnabled(false);
             if (g_pipe == pipe) g_pipe = INVALID_HANDLE_VALUE;
         }
+        ammod::audio_v2::InvalidateNativeClientsForModeSwitch(false);
         CloseHandle(pipe);
         Log(L"broker IPC disconnected; local runtime retired while broker-owned intent is preserved");
         Sleep(1000);

@@ -358,6 +358,65 @@ void NativeRenderGateState::EnableShadowAll() noexcept {
     }
 }
 
+void NativeRenderGateState::InvalidateAndDetachAll() noexcept {
+    std::lock_guard lock(mutex_);
+    for (auto* proxy : proxies_) {
+        if (proxy) proxy->InvalidateAndDetach();
+    }
+}
+
+namespace {
+
+struct LiveClientRegistry final {
+    std::mutex mutex;
+    std::vector<NativeAudioClientProxy*> clients;
+};
+
+LiveClientRegistry& ClientRegistry() noexcept {
+    static auto* registry = new LiveClientRegistry();
+    return *registry;
+}
+
+} // namespace
+
+void InvalidateNativeClientsForModeSwitch(bool targetExclusive) noexcept {
+    if (ammod::ProcessExiting()) return;
+    std::vector<NativeAudioClientProxy*> targets;
+    {
+        auto& registry = ClientRegistry();
+        std::lock_guard lock(registry.mutex);
+        targets.reserve(registry.clients.size());
+        for (auto* client : registry.clients) {
+            if (client && client->TryAddRef()) {
+                targets.push_back(client);
+            }
+        }
+    }
+    for (auto* client : targets) {
+        client->InvalidateForModeSwitch(targetExclusive);
+        client->Release();
+    }
+}
+
+NativeAudioClientProxy::NativeAudioClientProxy(IAudioClient* inner, NativeAudioCallbacks callbacks,
+                                               std::wstring endpoint, bool exclusiveMode)
+    : inner_(inner), callbacks_(callbacks), endpoint_(std::move(endpoint)),
+      exclusiveMode_(exclusiveMode) {
+    if (inner_) {
+        IAudioClient2* client2{};
+        supports2_ = SUCCEEDED(inner_->QueryInterface(
+            __uuidof(IAudioClient2), reinterpret_cast<void**>(&client2)));
+        if (client2) client2->Release();
+        IAudioClient3* client3{};
+        supports3_ = SUCCEEDED(inner_->QueryInterface(
+            __uuidof(IAudioClient3), reinterpret_cast<void**>(&client3)));
+        if (client3) client3->Release();
+    }
+    auto& registry = ClientRegistry();
+    std::lock_guard lock(registry.mutex);
+    registry.clients.push_back(this);
+}
+
 void NativeRenderGateProxy::DetachInner() noexcept {
     std::unique_lock lock(innerMutex_);
     // Handoff must leave an outstanding software transaction intact.
@@ -382,6 +441,17 @@ void NativeRenderGateProxy::DetachInner() noexcept {
 void NativeRenderGateProxy::EnableShadowMode() noexcept {
     std::lock_guard lock(innerMutex_);
     shadowMode_ = true;
+    handoffPending_ = false;
+}
+
+void NativeRenderGateProxy::InvalidateAndDetach() noexcept {
+    std::unique_lock lock(innerMutex_);
+    invalidated_ = true;
+    if (!inner_) return;
+    handoffPending_ = true;
+    drainCv_.wait(lock, [this] { return !nativeBufferInFlight_; });
+    inner_->Release();
+    inner_ = nullptr;
     handoffPending_ = false;
 }
 
@@ -414,13 +484,16 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Initialize(
     AUDCLNT_SHAREMODE shareMode, DWORD flags, REFERENCE_TIME duration,
     REFERENCE_TIME periodicity, const WAVEFORMATEX* format, LPCGUID sessionGuid) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
     {
         std::lock_guard control(controlMutex_);
         std::lock_guard lock(innerMutex_);
-        if (pumpMode_) {
+        if (invalidated_.load(std::memory_order_acquire)) {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
+        } else if (pumpMode_) {
             result = AUDCLNT_E_ALREADY_INITIALIZED;
-        } else if (shareMode == AUDCLNT_SHAREMODE_SHARED) {
+        } else if (exclusiveMode_ && shareMode == AUDCLNT_SHAREMODE_SHARED) {
             // Shared mode is a pure AME software terminal. The caller's shared
             // engine format is scheduler metadata, not source identity and not
             // the physical Windows endpoint contract. Accept any structurally
@@ -445,12 +518,14 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Initialize(
         } else if (inner_) {
             result = inner_->Initialize(shareMode, flags, duration, periodicity,
                                         format, sessionGuid);
+        } else {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
         }
     }
     if (SUCCEEDED(result) && format) {
         blockAlign_.store(format->nBlockAlign, std::memory_order_release);
     }
-    if (callbacks_.onInitialize) {
+    if (exclusiveMode_ && callbacks_.onInitialize) {
         callbacks_.onInitialize(callbacks_.context, this, endpoint_.c_str(), shareMode,
                                  flags, format, result);
     }
@@ -459,10 +534,13 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Initialize(
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetBufferSize(UINT32* frames) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
     {
         std::lock_guard lock(innerMutex_);
-        if (pumpMode_) {
+        if (invalidated_.load(std::memory_order_acquire)) {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
+        } else if (pumpMode_) {
             if (!frames) result = E_POINTER;
             else {
                 *frames = pumpBufferFrames_;
@@ -470,37 +548,45 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetBufferSize(UINT32* frames) 
             }
         } else if (inner_) {
             result = inner_->GetBufferSize(frames);
+        } else {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
         }
     }
-    Trace(L"GetBufferSize", result);
+    if (exclusiveMode_) Trace(L"GetBufferSize", result);
     return result;
 }
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetStreamLatency(REFERENCE_TIME* latency) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
     {
         std::lock_guard lock(innerMutex_);
-        if (pumpMode_) {
+        if (invalidated_.load(std::memory_order_acquire)) {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
+        } else if (pumpMode_) {
             if (!latency) result = E_POINTER;
             else {
                 *latency = kSoftwareBufferDuration;
                 result = S_OK;
             }
         } else {
-            result = inner_ ? inner_->GetStreamLatency(latency) : AUDCLNT_E_NOT_INITIALIZED;
+            result = inner_ ? inner_->GetStreamLatency(latency) : AUDCLNT_E_DEVICE_INVALIDATED;
         }
     }
-    Trace(L"GetStreamLatency", result);
+    if (exclusiveMode_) Trace(L"GetStreamLatency", result);
     return result;
 }
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetCurrentPadding(UINT32* frames) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
     {
         std::lock_guard lock(innerMutex_);
-        if (pumpMode_) {
+        if (invalidated_.load(std::memory_order_acquire)) {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
+        } else if (pumpMode_) {
             if (!frames) result = E_POINTER;
             else {
                 *frames = softwareBuffer_->Padding();
@@ -509,19 +595,24 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetCurrentPadding(UINT32* fram
             }
         } else if (inner_) {
             result = inner_->GetCurrentPadding(frames);
+        } else {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
         }
     }
-    Trace(L"GetCurrentPadding", result);
+    if (exclusiveMode_) Trace(L"GetCurrentPadding", result);
     return result;
 }
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::IsFormatSupported(
     AUDCLNT_SHAREMODE mode, const WAVEFORMATEX* format, WAVEFORMATEX** closest) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
     {
         std::lock_guard lock(innerMutex_);
-        if (mode == AUDCLNT_SHAREMODE_SHARED) {
+        if (invalidated_.load(std::memory_order_acquire)) {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
+        } else if (exclusiveMode_ && mode == AUDCLNT_SHAREMODE_SHARED) {
             if (!format) {
                 result = E_POINTER;
             } else if (IsUsableSharedFormat(format)) {
@@ -532,15 +623,20 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::IsFormatSupported(
             }
         } else {
             result = inner_ ? inner_->IsFormatSupported(mode, format, closest)
-                            : AUDCLNT_E_NOT_INITIALIZED;
+                            : AUDCLNT_E_DEVICE_INVALIDATED;
         }
     }
-    Trace(L"IsFormatSupported", result);
+    if (exclusiveMode_) Trace(L"IsFormatSupported", result);
     return result;
 }
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetMixFormat(WAVEFORMATEX** format) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
+    if (!exclusiveMode_) {
+        std::lock_guard lock(innerMutex_);
+        return inner_ ? inner_->GetMixFormat(format) : AUDCLNT_E_DEVICE_INVALIDATED;
+    }
     // This is only AME's advertised software-engine default. It is not source
     // metadata, not a physical Windows endpoint setting, and not an admission
     // requirement for a later shared Initialize call.
@@ -552,6 +648,12 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetMixFormat(WAVEFORMATEX** fo
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetDevicePeriod(
     REFERENCE_TIME* defaultPeriod, REFERENCE_TIME* minimumPeriod) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
+    if (!exclusiveMode_) {
+        std::lock_guard lock(innerMutex_);
+        return inner_ ? inner_->GetDevicePeriod(defaultPeriod, minimumPeriod)
+                      : AUDCLNT_E_DEVICE_INVALIDATED;
+    }
     HRESULT result = S_OK;
     if (!defaultPeriod && !minimumPeriod) {
         result = E_POINTER;
@@ -565,18 +667,26 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetDevicePeriod(
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Start() {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
     {
         std::lock_guard control(controlMutex_);
+        bool isPump = false;
         {
             std::lock_guard lock(innerMutex_);
-            if (pumpMode_) {
+            if (invalidated_.load(std::memory_order_acquire)) {
+                result = AUDCLNT_E_DEVICE_INVALIDATED;
+            } else if (pumpMode_) {
+                isPump = true;
                 result = softwareBuffer_->Start();
                 pumpStarted_ = SUCCEEDED(result) || pumpStarted_;
+            } else if (inner_) {
+                result = inner_->Start();
+            } else {
+                result = AUDCLNT_E_DEVICE_INVALIDATED;
             }
-            else if (inner_) result = inner_->Start();
         }
-        if (SUCCEEDED(result)) {
+        if (isPump && SUCCEEDED(result)) {
             result = StartPumpThread();
             if (FAILED(result)) {
                 std::lock_guard lock(innerMutex_);
@@ -585,76 +695,106 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Start() {
             }
         }
     }
-    if (callbacks_.onStart) callbacks_.onStart(callbacks_.context, this, result);
+    if (exclusiveMode_ && callbacks_.onStart) callbacks_.onStart(callbacks_.context, this, result);
     return result;
 }
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Stop() {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return S_OK;
     // Natural streaming EOF is not guaranteed to produce a final zero-packet
     // Fill before Apple asks the software-backed client to Stop. Give the
     // existing native scheduler a brief chance to finish its producer tail
     // while the pump is still alive. Explicit pause/seek/skip paths are
     // rejected by the runtime callback and return immediately.
-    if (callbacks_.beforeStop) {
+    if (exclusiveMode_ && callbacks_.beforeStop) {
         (void)callbacks_.beforeStop(callbacks_.context, this);
     }
 
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
     {
         std::lock_guard control(controlMutex_);
+        bool isPump = false;
         {
             std::lock_guard lock(innerMutex_);
-            if (pumpMode_) {
+            if (invalidated_.load(std::memory_order_acquire)) {
+                result = S_OK;
+            } else if (pumpMode_) {
+                isPump = true;
                 softwareBuffer_->Stop();
                 pumpStarted_ = false;
                 result = S_OK;
+            } else if (inner_) {
+                result = inner_->Stop();
+            } else {
+                result = S_OK;
             }
-            else if (inner_) result = inner_->Stop();
         }
-        if (pumpMode_) StopPumpThread();
+        if (isPump) StopPumpThread();
     }
-    if (callbacks_.onStop) callbacks_.onStop(callbacks_.context, this, result);
-    Trace(L"Stop", result);
+    if (exclusiveMode_) {
+        if (callbacks_.onStop) callbacks_.onStop(callbacks_.context, this, result);
+        Trace(L"Stop", result);
+    }
     return result;
 }
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Reset() {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
     {
         std::lock_guard control(controlMutex_);
         std::lock_guard lock(innerMutex_);
-        if (pumpMode_) {
+        if (invalidated_.load(std::memory_order_acquire)) {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
+        } else if (pumpMode_) {
             result = softwareBuffer_->Reset();
+        } else if (inner_) {
+            result = inner_->Reset();
+        } else {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
         }
-        else if (inner_) result = inner_->Reset();
     }
-    if (callbacks_.onReset) callbacks_.onReset(callbacks_.context, this, result);
-    Trace(L"Reset", result);
+    if (exclusiveMode_) {
+        if (callbacks_.onReset) callbacks_.onReset(callbacks_.context, this, result);
+        Trace(L"Reset", result);
+    }
     return result;
 }
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::SetEventHandle(HANDLE eventHandle) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
     {
         std::lock_guard lock(innerMutex_);
-        if (pumpMode_) {
+        if (invalidated_.load(std::memory_order_acquire)) {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
+        } else if (pumpMode_) {
             pumpEvent_.store(eventHandle, std::memory_order_release);
             result = eventHandle ? S_OK : E_INVALIDARG;
         } else if (inner_) {
             result = inner_->SetEventHandle(eventHandle);
+            if (SUCCEEDED(result)) {
+                passthroughEvent_.store(eventHandle, std::memory_order_release);
+            }
+        } else {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
         }
     }
-    Trace(L"SetEventHandle", result);
+    if (exclusiveMode_) Trace(L"SetEventHandle", result);
     return result;
 }
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetService(REFIID iid, void** service) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) {
+        if (service) *service = nullptr;
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
     if (!service) {
-        TraceService(iid, E_POINTER);
+        if (exclusiveMode_) TraceService(iid, E_POINTER);
         return E_POINTER;
     }
     *service = nullptr;
@@ -671,7 +811,9 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetService(REFIID iid, void** 
     bool softwareSession = false;
     {
         std::lock_guard lock(innerMutex_);
-        if (pumpMode_ && iid == __uuidof(IAudioRenderClient)) {
+        if (invalidated_.load(std::memory_order_acquire)) {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
+        } else if (pumpMode_ && iid == __uuidof(IAudioRenderClient)) {
             result = S_OK;
             softwareRender = true;
         } else if (pumpMode_ && iid == __uuidof(IAudioClock)) {
@@ -710,6 +852,8 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetService(REFIID iid, void** 
             }
         } else if (inner_) {
             result = inner_->GetService(iid, service);
+        } else {
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
         }
     }
     if (softwareClock) {
@@ -737,30 +881,38 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetService(REFIID iid, void** 
         return S_OK;
     }
     if (FAILED(result) || !*service || iid != __uuidof(IAudioRenderClient)) {
-        TraceService(iid, result);
-        Trace(serviceName, result);
+        if (exclusiveMode_) {
+            TraceService(iid, result);
+            Trace(serviceName, result);
+        }
         return result;
     }
 
     auto* render = static_cast<IAudioRenderClient*>(*service);
     auto* proxy = new (std::nothrow) NativeRenderGateProxy(
-        render, callbacks_, this, blockAlign_.load(std::memory_order_acquire), renderState_);
+        render, exclusiveMode_ ? callbacks_ : NativeAudioCallbacks{}, this,
+        blockAlign_.load(std::memory_order_acquire), renderState_);
     if (!proxy) {
         render->Release();
         *service = nullptr;
-        TraceService(iid, E_OUTOFMEMORY);
-        Trace(serviceName, E_OUTOFMEMORY);
+        if (exclusiveMode_) {
+            TraceService(iid, E_OUTOFMEMORY);
+            Trace(serviceName, E_OUTOFMEMORY);
+        }
         return E_OUTOFMEMORY;
     }
     *service = static_cast<IAudioRenderClient*>(proxy);
-    TraceService(iid, S_OK);
-    Trace(serviceName, S_OK);
+    if (exclusiveMode_) {
+        TraceService(iid, S_OK);
+        Trace(serviceName, S_OK);
+    }
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::IsOffloadCapable(
     AUDIO_STREAM_CATEGORY category, BOOL* capable) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     auto* client = Inner2();
     if (!client) return E_NOINTERFACE;
     const HRESULT result = client->IsOffloadCapable(category, capable);
@@ -771,6 +923,7 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::IsOffloadCapable(
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::SetClientProperties(
     const AudioClientProperties* properties) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
     auto* client = Inner2();
     if (!client) return E_NOINTERFACE;
     const HRESULT result = client->SetClientProperties(properties);
@@ -782,7 +935,8 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetBufferSizeLimits(
     const WAVEFORMATEX* format, BOOL eventDriven, REFERENCE_TIME* minimum,
     REFERENCE_TIME* maximum) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
-    if (IsUsableSharedFormat(format)) {
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
+    if (exclusiveMode_ && IsUsableSharedFormat(format)) {
         if (!minimum || !maximum) return E_POINTER;
         (void)eventDriven;
         *minimum = kSoftwareEnginePeriod;
@@ -800,6 +954,15 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetSharedModeEnginePeriod(
     const WAVEFORMATEX* format, UINT32* defaultFrames, UINT32* fundamentalFrames,
     UINT32* minimumFrames, UINT32* maximumFrames) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
+    if (!exclusiveMode_) {
+        auto* client = Inner3();
+        if (!client) return E_NOINTERFACE;
+        const HRESULT result = client->GetSharedModeEnginePeriod(
+            format, defaultFrames, fundamentalFrames, minimumFrames, maximumFrames);
+        client->Release();
+        return result;
+    }
     if (!format || !defaultFrames || !fundamentalFrames || !minimumFrames || !maximumFrames) {
         return E_POINTER;
     }
@@ -815,6 +978,14 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetSharedModeEnginePeriod(
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetCurrentSharedModeEnginePeriod(
     WAVEFORMATEX** format, UINT32* frames) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
+    if (!exclusiveMode_) {
+        auto* client = Inner3();
+        if (!client) return E_NOINTERFACE;
+        const HRESULT result = client->GetCurrentSharedModeEnginePeriod(format, frames);
+        client->Release();
+        return result;
+    }
     if (!format || !frames) return E_POINTER;
     UINT32 sampleRate{};
     {
@@ -830,6 +1001,18 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetCurrentSharedModeEnginePeri
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::InitializeSharedAudioStream(
     DWORD flags, UINT32 periodFrames, const WAVEFORMATEX* format, LPCGUID sessionGuid) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
+    if (invalidated_.load(std::memory_order_acquire)) return AUDCLNT_E_DEVICE_INVALIDATED;
+    if (!exclusiveMode_) {
+        auto* client = Inner3();
+        if (!client) return E_NOINTERFACE;
+        const HRESULT result = client->InitializeSharedAudioStream(
+            flags, periodFrames, format, sessionGuid);
+        if (SUCCEEDED(result) && format) {
+            blockAlign_.store(format->nBlockAlign, std::memory_order_release);
+        }
+        client->Release();
+        return result;
+    }
     if (!format) return E_POINTER;
     if (!IsUsableSharedFormat(format)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
     if (periodFrames != SoftwareQuantumFrames(format->nSamplesPerSec)) {
@@ -849,6 +1032,14 @@ IAudioClient2* NativeAudioClientProxy::Inner2() const noexcept {
         __uuidof(IAudioClient2), reinterpret_cast<void**>(&client))) ? client : nullptr;
 }
 
+IAudioClient3* NativeAudioClientProxy::Inner3() const noexcept {
+    std::lock_guard lock(innerMutex_);
+    if (!inner_ || !supports3_) return nullptr;
+    IAudioClient3* client{};
+    return SUCCEEDED(inner_->QueryInterface(
+        __uuidof(IAudioClient3), reinterpret_cast<void**>(&client))) ? client : nullptr;
+}
+
 void NativeAudioClientProxy::Trace(const wchar_t* method, HRESULT result) noexcept {
     if (callbacks_.onMethod) callbacks_.onMethod(callbacks_.context, this, method, result);
 }
@@ -858,6 +1049,12 @@ void NativeAudioClientProxy::TraceService(REFIID iid, HRESULT result) noexcept {
 }
 
 NativeAudioClientProxy::~NativeAudioClientProxy() {
+    {
+        auto& registry = ClientRegistry();
+        std::lock_guard lock(registry.mutex);
+        const auto it = std::find(registry.clients.begin(), registry.clients.end(), this);
+        if (it != registry.clients.end()) registry.clients.erase(it);
+    }
     if (softwareBuffer_) softwareBuffer_->Stop();
     StopPumpThread();
     IAudioClient* inner{};
@@ -1003,6 +1200,37 @@ void NativeAudioClientProxy::FinalizeExclusiveHandoff() noexcept {
         inner_ = nullptr;
     }
     if (inner) inner->Release();
+}
+
+void NativeAudioClientProxy::InvalidateForModeSwitch(bool targetExclusive) noexcept {
+    if (exclusiveMode_ == targetExclusive) return;
+    if (invalidated_.exchange(true, std::memory_order_acq_rel)) return;
+    renderState_->InvalidateAndDetachAll();
+    HANDLE wakeEvent{};
+    IAudioClient* inner{};
+    bool wasPump = false;
+    {
+        std::lock_guard control(controlMutex_);
+        {
+            std::lock_guard lock(innerMutex_);
+            wasPump = pumpMode_;
+            if (pumpMode_) {
+                if (softwareBuffer_) softwareBuffer_->Stop();
+                pumpStarted_ = false;
+                wakeEvent = pumpEvent_.load(std::memory_order_acquire);
+            } else {
+                wakeEvent = passthroughEvent_.load(std::memory_order_acquire);
+            }
+            inner = inner_;
+            inner_ = nullptr;
+        }
+        if (wasPump) StopPumpThread();
+    }
+    if (inner) {
+        (void)inner->Stop();
+        inner->Release();
+    }
+    if (wakeEvent) SetEvent(wakeEvent);
 }
 
 } // namespace ammod::audio_v2
