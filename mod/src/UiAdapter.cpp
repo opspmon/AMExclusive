@@ -13,7 +13,6 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Globalization.h>
-#include <winrt/Windows.Media.Control.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
@@ -238,103 +237,69 @@ bool SendEnabled(bool enabled) {
     return true;
 }
 
-// Automatically perform a tiny in-place GSMTC seek after toggling Exclusive
-// mode so Apple Music cleanly tears down and rebuilds its AudioUnit +
-// IAudioClient on the target path (Shared -> Exclusive or Exclusive -> Shared)
-// without stalling Pause or requiring the user to drag the scrubber manually.
+// Automatically perform a tiny in-place native IPlayer::SetPositionAsync seek
+// after toggling Exclusive mode while playing so Apple Music cleanly tears down
+// and rebuilds its AudioUnit + IAudioClient on the target path (Shared ->
+// Exclusive or Exclusive -> Shared) without requiring manual scrubbing.
 void ScheduleModeSwitchRebind(bool targetEnabled) {
     const auto serial = g_modeSwitchRebindSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::thread([targetEnabled, serial] {
-        const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        try {
-            // Wait briefly for SetEnabled -> Broker -> Agent SetUiEnabled()
-            // so the rebuilt IAudioClient observes the new mode immediately.
-            Sleep(160);
-            if (g_modeSwitchRebindSerial.load(std::memory_order_acquire) != serial) {
-                if (coHr == S_OK || coHr == S_FALSE) CoUninitialize();
-                return;
-            }
-            if ((StatusSnapshot().enabledIntent != 0) != targetEnabled) {
-                if (coHr == S_OK || coHr == S_FALSE) CoUninitialize();
-                return;
-            }
-            using namespace Windows::Media::Control;
-            const auto manager =
-                GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-            GlobalSystemMediaTransportControlsSession appleSession{nullptr};
-            if (manager) {
-                for (const auto& session : manager.GetSessions()) {
-                    const std::wstring source = session.SourceAppUserModelId().c_str();
-                    if (source.find(L"AppleMusic") != std::wstring::npos) {
-                        appleSession = session;
-                        break;
-                    }
-                }
-            }
-            if (!appleSession) {
-                Log(L"mode switch rebind skipped: no AppleMusic GSMTC session");
-                if (coHr == S_OK || coHr == S_FALSE) CoUninitialize();
-                return;
-            }
-            const auto info = appleSession.GetPlaybackInfo();
-            const auto playbackStatus = info.PlaybackStatus();
-            const bool isPlaying =
-                playbackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-            const bool isPaused =
-                playbackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused;
-            if ((!isPlaying && !isPaused) || !info.Controls().IsPlaybackPositionEnabled()) {
-                Log(L"mode switch rebind skipped: status=" +
-                    std::to_wstring(static_cast<int>(playbackStatus)) +
-                    L" canSeek=" + std::to_wstring(info.Controls().IsPlaybackPositionEnabled()));
-                if (coHr == S_OK || coHr == S_FALSE) CoUninitialize();
-                return;
-            }
-            const auto timeline = appleSession.GetTimelineProperties();
-            const std::int64_t startTicks = timeline.StartTime().count();
-            const std::int64_t endTicks = timeline.EndTime().count();
-            std::int64_t posTicks = timeline.Position().count();
-            if (isPlaying) {
-                const auto lastUpdated = timeline.LastUpdatedTime();
-                const auto now = winrt::clock::now();
-                if (lastUpdated.time_since_epoch().count() > 0 && now > lastUpdated) {
-                    const std::int64_t elapsed = (now - lastUpdated).count();
-                    if (elapsed > 0 && elapsed < 3600LL * 10'000'000LL) {
-                        posTicks += elapsed;
-                    }
-                }
-            }
-            constexpr std::int64_t kNudgeTicks = 500'000; // 50 ms
-            std::int64_t targetTicks = posTicks;
-            if (posTicks > startTicks + kNudgeTicks) {
-                targetTicks = posTicks - kNudgeTicks;
-            } else if (endTicks > startTicks + kNudgeTicks) {
-                targetTicks = startTicks + kNudgeTicks;
-            } else {
-                targetTicks = startTicks;
-            }
-            if (endTicks > startTicks && targetTicks >= endTicks) {
-                targetTicks = std::max(startTicks, endTicks - kNudgeTicks);
-            }
-            if (g_modeSwitchRebindSerial.load(std::memory_order_acquire) != serial) {
-                if (coHr == S_OK || coHr == S_FALSE) CoUninitialize();
-                return;
-            }
-            const bool accepted = appleSession.TryChangePlaybackPositionAsync(targetTicks).get();
-            Log(L"mode switch rebind seek enabled=" + std::to_wstring(targetEnabled) +
-                L" playing=" + std::to_wstring(isPlaying) +
-                L" pos=" + std::to_wstring(posTicks) +
-                L" target=" + std::to_wstring(targetTicks) +
-                L" accepted=" + std::to_wstring(accepted));
-        } catch (const winrt::hresult_error& error) {
-            Log(L"mode switch rebind failed hr=0x" + [&] {
-                std::wostringstream text;
-                text << std::hex << static_cast<std::uint32_t>(error.code());
-                return text.str();
-            }());
-        } catch (...) {
-            Log(L"mode switch rebind failed with non-WinRT exception");
+        // Wait briefly for SetEnabled -> Broker -> Agent SetUiEnabled()
+        // so the rebuilt IAudioClient observes the new mode immediately.
+        Sleep(160);
+        if (g_modeSwitchRebindSerial.load(std::memory_order_acquire) != serial) return;
+        if ((StatusSnapshot().enabledIntent != 0) != targetEnabled) return;
+
+        Microsoft::UI::Dispatching::DispatcherQueue dispatcher{nullptr};
+        {
+            std::lock_guard lock(g_uiTargetMutex);
+            dispatcher = g_dispatcher;
         }
-        if (coHr == S_OK || coHr == S_FALSE) CoUninitialize();
+        if (!dispatcher) {
+            Log(L"mode switch rebind skipped: no UI dispatcher");
+            return;
+        }
+        (void)dispatcher.TryEnqueue([targetEnabled, serial] {
+            try {
+                if (g_modeSwitchRebindSerial.load(std::memory_order_acquire) != serial) return;
+                if ((StatusSnapshot().enabledIntent != 0) != targetEnabled) return;
+                auto player = ApplePlayback::Player::Current();
+                if (!player) {
+                    Log(L"mode switch rebind skipped: no Apple player");
+                    return;
+                }
+                auto state = player.PlayerState();
+                auto item = player.NowPlayingItem();
+                const bool isPlaying = state && state.IsPlaying();
+                const bool canSeek = item && item.CanBePositioned();
+                if (!isPlaying || !canSeek) {
+                    Log(L"mode switch rebind skipped: playing=" + std::to_wstring(isPlaying) +
+                        L" canSeek=" + std::to_wstring(canSeek));
+                    return;
+                }
+                const std::int64_t pos = item.CurrentPosition();
+                const std::int64_t dur = item.Duration();
+                constexpr std::int64_t kNudgeTicks = 500'000; // 50 ms
+                std::int64_t target = pos > kNudgeTicks ? pos - kNudgeTicks : 0;
+                if (dur > kNudgeTicks && target >= dur) {
+                    target = dur - kNudgeTicks;
+                }
+                (void)player.SetPositionAsync(target, false);
+                Log(L"mode switch rebind native SetPositionAsync enabled=" +
+                    std::to_wstring(targetEnabled) +
+                    L" pos=" + std::to_wstring(pos) +
+                    L" dur=" + std::to_wstring(dur) +
+                    L" target=" + std::to_wstring(target));
+            } catch (const winrt::hresult_error& error) {
+                Log(L"mode switch rebind failed hr=0x" + [&] {
+                    std::wostringstream text;
+                    text << std::hex << static_cast<std::uint32_t>(error.code());
+                    return text.str();
+                }());
+            } catch (...) {
+                Log(L"mode switch rebind failed with non-WinRT exception");
+            }
+        });
     }).detach();
 }
 
