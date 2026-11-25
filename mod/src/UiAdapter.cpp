@@ -75,6 +75,9 @@ std::atomic<bool> g_suppressToggle{};
 std::atomic<int> g_programmaticToggleValue{-1};
 std::atomic<int> g_pendingEnabled{-1};
 std::atomic<std::uint64_t> g_modeSwitchRebindSerial{};
+std::atomic<int> g_pendingPausedRebind{-1}; // -1 = none, 0 = Off, 1 = On
+std::atomic<std::uint64_t> g_pendingPausedRebindItem{};
+std::atomic<ULONGLONG> g_lastPausedTick{};
 std::atomic<int> g_pendingHardwareBufferMs{-1};
 std::atomic<int> g_requestedHardwareBufferMs{-1};
 std::atomic<ULONGLONG> g_hardwareBufferAckDeadlineTick{};
@@ -237,11 +240,78 @@ bool SendEnabled(bool enabled) {
     return true;
 }
 
+void PerformNativeModeSwitchSeek(bool targetEnabled, std::uint64_t serial,
+                                 const wchar_t* trigger, bool deferIfPaused) {
+    try {
+        if (g_modeSwitchRebindSerial.load(std::memory_order_acquire) != serial) return;
+        const auto snapshot = StatusSnapshot();
+        if ((snapshot.enabledIntent != 0) != targetEnabled) return;
+        if (targetEnabled &&
+            (snapshot.state == RuntimeState::Probing || snapshot.state == RuntimeState::Active)) {
+            Log(std::wstring(L"mode switch rebind skipped (") + trigger +
+                L"): already probing/active state=" +
+                std::to_wstring(static_cast<unsigned>(snapshot.state)));
+            return;
+        }
+        auto player = ApplePlayback::Player::Current();
+        if (!player) {
+            Log(std::wstring(L"mode switch rebind skipped (") + trigger + L"): no Apple player");
+            return;
+        }
+        auto state = player.PlayerState();
+        auto item = player.NowPlayingItem();
+        const bool isPlaying = state && state.IsPlaying();
+        const bool canSeek = item && item.CanBePositioned();
+        if (!isPlaying) {
+            if (deferIfPaused && canSeek) {
+                const auto queueItem = item.PlayQueueItemID();
+                g_pendingPausedRebind.store(targetEnabled ? 1 : 0, std::memory_order_release);
+                g_pendingPausedRebindItem.store(queueItem, std::memory_order_release);
+                Log(std::wstring(L"mode switch rebind deferred until resume enabled=") +
+                    std::to_wstring(targetEnabled) + L" item=" + std::to_wstring(queueItem));
+            } else {
+                Log(std::wstring(L"mode switch rebind skipped (") + trigger +
+                    L"): playing=0 canSeek=" + std::to_wstring(canSeek));
+            }
+            return;
+        }
+        if (!canSeek) {
+            Log(std::wstring(L"mode switch rebind skipped (") + trigger + L"): playing=1 canSeek=0");
+            return;
+        }
+        g_pendingPausedRebind.store(-1, std::memory_order_release);
+        const std::int64_t pos = item.CurrentPosition();
+        const std::int64_t dur = item.Duration();
+        constexpr std::int64_t kNudgeTicks = 500'000; // 50 ms
+        std::int64_t target = pos > kNudgeTicks ? pos - kNudgeTicks : 0;
+        if (dur > kNudgeTicks && target >= dur) {
+            target = dur - kNudgeTicks;
+        }
+        (void)player.SetPositionAsync(target, false);
+        Log(std::wstring(L"mode switch rebind native SetPositionAsync trigger=") + trigger +
+            L" enabled=" + std::to_wstring(targetEnabled) +
+            L" pos=" + std::to_wstring(pos) +
+            L" dur=" + std::to_wstring(dur) +
+            L" target=" + std::to_wstring(target));
+    } catch (const winrt::hresult_error& error) {
+        Log(std::wstring(L"mode switch rebind failed (") + trigger + L") hr=0x" + [&] {
+            std::wostringstream text;
+            text << std::hex << static_cast<std::uint32_t>(error.code());
+            return text.str();
+        }());
+    } catch (...) {
+        Log(std::wstring(L"mode switch rebind failed (") + trigger + L") with non-WinRT exception");
+    }
+}
+
 // Automatically perform a tiny in-place native IPlayer::SetPositionAsync seek
 // after toggling Exclusive mode while playing so Apple Music cleanly tears down
 // and rebuilds its AudioUnit + IAudioClient on the target path (Shared ->
 // Exclusive or Exclusive -> Shared) without requiring manual scrubbing.
+// If toggled while paused, defer the rebind until playback resumes so resuming
+// within Apple Music's ~5 s pause keepalive window also switches immediately.
 void ScheduleModeSwitchRebind(bool targetEnabled) {
+    g_pendingPausedRebind.store(-1, std::memory_order_release);
     const auto serial = g_modeSwitchRebindSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::thread([targetEnabled, serial] {
         // Wait until the Broker/Agent status reflects the new mode before
@@ -273,45 +343,39 @@ void ScheduleModeSwitchRebind(bool targetEnabled) {
             return;
         }
         (void)dispatcher.TryEnqueue([targetEnabled, serial] {
-            try {
-                if (g_modeSwitchRebindSerial.load(std::memory_order_acquire) != serial) return;
-                if ((StatusSnapshot().enabledIntent != 0) != targetEnabled) return;
-                auto player = ApplePlayback::Player::Current();
-                if (!player) {
-                    Log(L"mode switch rebind skipped: no Apple player");
-                    return;
-                }
-                auto state = player.PlayerState();
-                auto item = player.NowPlayingItem();
-                const bool isPlaying = state && state.IsPlaying();
-                const bool canSeek = item && item.CanBePositioned();
-                if (!isPlaying || !canSeek) {
-                    Log(L"mode switch rebind skipped: playing=" + std::to_wstring(isPlaying) +
-                        L" canSeek=" + std::to_wstring(canSeek));
-                    return;
-                }
-                const std::int64_t pos = item.CurrentPosition();
-                const std::int64_t dur = item.Duration();
-                constexpr std::int64_t kNudgeTicks = 500'000; // 50 ms
-                std::int64_t target = pos > kNudgeTicks ? pos - kNudgeTicks : 0;
-                if (dur > kNudgeTicks && target >= dur) {
-                    target = dur - kNudgeTicks;
-                }
-                (void)player.SetPositionAsync(target, false);
-                Log(L"mode switch rebind native SetPositionAsync enabled=" +
-                    std::to_wstring(targetEnabled) +
-                    L" pos=" + std::to_wstring(pos) +
-                    L" dur=" + std::to_wstring(dur) +
-                    L" target=" + std::to_wstring(target));
-            } catch (const winrt::hresult_error& error) {
-                Log(L"mode switch rebind failed hr=0x" + [&] {
-                    std::wostringstream text;
-                    text << std::hex << static_cast<std::uint32_t>(error.code());
-                    return text.str();
-                }());
-            } catch (...) {
-                Log(L"mode switch rebind failed with non-WinRT exception");
-            }
+            PerformNativeModeSwitchSeek(targetEnabled, serial, L"toggle", true);
+        });
+    }).detach();
+}
+
+void ScheduleResumeModeRebind(bool targetEnabled, bool withinKeepalive) {
+    if (!targetEnabled && !withinKeepalive) {
+        Log(L"mode switch rebind skipped (resume): pause exceeded keepalive");
+        return;
+    }
+    const auto serial = g_modeSwitchRebindSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::thread([targetEnabled, serial] {
+        // Give Apple Music a brief window after Play to either naturally open a
+        // fresh IAudioClient (when pause exceeded ~5 s) or finish resuming the
+        // kept-alive AudioUnit (when pause was < 5 s).
+        Sleep(120u);
+        if (g_modeSwitchRebindSerial.load(std::memory_order_acquire) != serial) return;
+        const auto snapshot = StatusSnapshot();
+        if ((snapshot.enabledIntent != 0) != targetEnabled) return;
+        if (targetEnabled &&
+            (snapshot.state == RuntimeState::Probing || snapshot.state == RuntimeState::Active)) {
+            Log(L"mode switch rebind skipped (resume): already probing/active state=" +
+                std::to_wstring(static_cast<unsigned>(snapshot.state)));
+            return;
+        }
+        Microsoft::UI::Dispatching::DispatcherQueue dispatcher{nullptr};
+        {
+            std::lock_guard lock(g_uiTargetMutex);
+            dispatcher = g_dispatcher;
+        }
+        if (!dispatcher) return;
+        (void)dispatcher.TryEnqueue([targetEnabled, serial] {
+            PerformNativeModeSwitchSeek(targetEnabled, serial, L"resume", false);
         });
     }).detach();
 }
@@ -1158,12 +1222,32 @@ void RefreshPlaybackState(const std::shared_ptr<UiWindowContext>& context) noexc
         // process cannot reset revisions below those retained by a live Agent.
         const auto revision = PlaybackRevision();
         if (!revision) return;
+        const auto previousState = context->lastPlaybackState;
         QueueTransport(std::wstring(observed == ammod::ui::PlaybackState::Playing
             ? L"playback_playing:" : L"playback_paused:") + std::to_wstring(queueItem),
             revision);
         context->lastPlaybackState = observed;
         context->lastPlaybackItem = queueItem;
         context->playbackSync = sync;
+        if (observed == ammod::ui::PlaybackState::Paused &&
+            previousState != ammod::ui::PlaybackState::Paused) {
+            g_lastPausedTick.store(GetTickCount64(), std::memory_order_release);
+        } else if (observed == ammod::ui::PlaybackState::Playing &&
+                   previousState != ammod::ui::PlaybackState::Playing) {
+            const int pending = g_pendingPausedRebind.exchange(-1, std::memory_order_acq_rel);
+            if (pending != -1) {
+                const auto pendingItem = g_pendingPausedRebindItem.load(std::memory_order_acquire);
+                const bool sameItem = (pendingItem == 0 || queueItem == pendingItem);
+                const bool targetEnabled = (pending != 0);
+                const auto pausedTick = g_lastPausedTick.load(std::memory_order_acquire);
+                const auto now = GetTickCount64();
+                const bool withinKeepalive =
+                    (pausedTick == 0 || (now >= pausedTick && now - pausedTick <= 10000u));
+                if (sameItem && (StatusSnapshot().enabledIntent != 0) == targetEnabled) {
+                    ScheduleResumeModeRebind(targetEnabled, withinKeepalive);
+                }
+            }
+        }
     } catch (const hresult_error& error) {
         ClearPlaybackObserver(context);
         if (context->playbackError != error.code().value) {
