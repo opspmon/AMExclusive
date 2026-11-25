@@ -238,19 +238,7 @@ private:
 class NativeAudioClientProxy final : public IAudioClient3 {
 public:
     NativeAudioClientProxy(IAudioClient* inner, NativeAudioCallbacks callbacks,
-                           std::wstring endpoint)
-        : inner_(inner), callbacks_(callbacks), endpoint_(std::move(endpoint)) {
-        if (inner_) {
-            IAudioClient2* client2{};
-            supports2_ = SUCCEEDED(inner_->QueryInterface(
-                __uuidof(IAudioClient2), reinterpret_cast<void**>(&client2)));
-            if (client2) client2->Release();
-            IAudioClient3* client3{};
-            supports3_ = SUCCEEDED(inner_->QueryInterface(
-                __uuidof(IAudioClient3), reinterpret_cast<void**>(&client3)));
-            if (client3) client3->Release();
-        }
-    }
+                           std::wstring endpoint);
 
     NativeAudioClientProxy(const NativeAudioClientProxy&) = delete;
     NativeAudioClientProxy& operator=(const NativeAudioClientProxy&) = delete;
@@ -322,7 +310,10 @@ private:
     bool supports2_{};
     bool supports3_{};
     std::atomic<UINT32> blockAlign_{};
+    std::vector<BYTE> cachedMixFormat_;
+    UINT32 cachedMixSampleRate_{};
     UINT32 pumpSampleRate_{};
+    WORD pumpChannels_{2u};
     UINT32 pumpQuantumFrames_{};
     UINT32 pumpBufferFrames_{};
     bool pumpMode_{};

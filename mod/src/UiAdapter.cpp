@@ -244,9 +244,22 @@ bool SendEnabled(bool enabled) {
 void ScheduleModeSwitchRebind(bool targetEnabled) {
     const auto serial = g_modeSwitchRebindSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::thread([targetEnabled, serial] {
-        // Wait briefly for SetEnabled -> Broker -> Agent SetUiEnabled()
-        // so the rebuilt IAudioClient observes the new mode immediately.
-        Sleep(160);
+        // Wait until the Broker/Agent status reflects the new mode before
+        // seeking. For Exclusive -> Shared, wait until the exclusive sink has
+        // actually closed (RuntimeState::Off) plus a brief settle margin so the
+        // physical endpoint is ready when Apple Music opens Shared WASAPI.
+        const auto deadline = GetTickCount64() + 600u;
+        for (;;) {
+            Sleep(25);
+            if (g_modeSwitchRebindSerial.load(std::memory_order_acquire) != serial) return;
+            const auto snapshot = StatusSnapshot();
+            const bool intentMatched = (snapshot.enabledIntent != 0) == targetEnabled;
+            const bool settled = targetEnabled
+                ? intentMatched
+                : (intentMatched && snapshot.state == RuntimeState::Off);
+            if (settled || GetTickCount64() >= deadline) break;
+        }
+        Sleep(targetEnabled ? 120u : 150u);
         if (g_modeSwitchRebindSerial.load(std::memory_order_acquire) != serial) return;
         if ((StatusSnapshot().enabledIntent != 0) != targetEnabled) return;
 

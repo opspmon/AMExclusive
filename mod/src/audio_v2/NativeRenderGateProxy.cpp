@@ -142,7 +142,8 @@ private:
 
 class PumpStreamVolume final : public IAudioStreamVolume {
 public:
-    PumpStreamVolume() noexcept { volumes_.fill(1.0f); }
+    explicit PumpStreamVolume(UINT32 channelCount = 2u)
+        : volumes_(std::max<UINT32>(1u, channelCount), 1.0f) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
@@ -168,7 +169,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetChannelCount(UINT32* channelCount) override {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
         if (!channelCount) return E_POINTER;
-        *channelCount = 2;
+        *channelCount = static_cast<UINT32>(volumes_.size());
         return S_OK;
     }
 
@@ -215,7 +216,7 @@ private:
     ~PumpStreamVolume() = default;
 
     std::mutex mutex_;
-    std::array<float, 2> volumes_{};
+    std::vector<float> volumes_;
     std::atomic<ULONG> references_{1};
 };
 
@@ -385,6 +386,43 @@ void NativeRenderGateProxy::EnableShadowMode() noexcept {
     handoffPending_ = false;
 }
 
+NativeAudioClientProxy::NativeAudioClientProxy(IAudioClient* inner,
+                                               NativeAudioCallbacks callbacks,
+                                               std::wstring endpoint)
+    : inner_(inner), callbacks_(callbacks), endpoint_(std::move(endpoint)) {
+    if (inner_) {
+        IAudioClient2* client2{};
+        supports2_ = SUCCEEDED(inner_->QueryInterface(
+            __uuidof(IAudioClient2), reinterpret_cast<void**>(&client2)));
+        if (client2) client2->Release();
+        IAudioClient3* client3{};
+        supports3_ = SUCCEEDED(inner_->QueryInterface(
+            __uuidof(IAudioClient3), reinterpret_cast<void**>(&client3)));
+        if (client3) client3->Release();
+
+        // Snapshot the physical endpoint's real Windows shared mix format so
+        // Apple's CoreAudio HAL caches the same rate/layout that real WASAPI
+        // expects if Exclusive mode is later turned off while the AudioUnit
+        // stays alive (avoiding AUDCLNT_E_UNSUPPORTED_FORMAT stalls on
+        // Exclusive -> Shared hot-switching).
+        WAVEFORMATEX* rawMix{};
+        if (SUCCEEDED(inner_->GetMixFormat(&rawMix)) && rawMix) {
+            if (IsUsableSharedFormat(rawMix)) {
+                const std::size_t totalBytes = sizeof(WAVEFORMATEX) + rawMix->cbSize;
+                try {
+                    cachedMixFormat_.resize(totalBytes);
+                    std::memcpy(cachedMixFormat_.data(), rawMix, totalBytes);
+                    cachedMixSampleRate_ = rawMix->nSamplesPerSec;
+                } catch (...) {
+                    cachedMixFormat_.clear();
+                    cachedMixSampleRate_ = 0;
+                }
+            }
+            CoTaskMemFree(rawMix);
+        }
+    }
+}
+
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::QueryInterface(REFIID iid, void** object) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
     if (!object) return E_POINTER;
@@ -436,6 +474,7 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Initialize(
                 }
                 pumpMode_ = true;
                 pumpSampleRate_ = format->nSamplesPerSec;
+                pumpChannels_ = format->nChannels;
                 pumpQuantumFrames_ = SoftwareQuantumFrames(pumpSampleRate_);
                 pumpBufferFrames_ = SoftwareBufferFrames(pumpSampleRate_);
                 pumpEventDriven_ = (flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0;
@@ -541,10 +580,24 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::IsFormatSupported(
 
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetMixFormat(WAVEFORMATEX** format) {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
-    // This is only AME's advertised software-engine default. It is not source
-    // metadata, not a physical Windows endpoint setting, and not an admission
-    // requirement for a later shared Initialize call.
-    const HRESULT result = AllocateSoftwareMixFormat(format);
+    if (!format) {
+        Trace(L"GetMixFormat", E_POINTER);
+        return E_POINTER;
+    }
+    *format = nullptr;
+    HRESULT result = E_FAIL;
+    if (!cachedMixFormat_.empty()) {
+        auto* allocated = static_cast<BYTE*>(CoTaskMemAlloc(cachedMixFormat_.size()));
+        if (!allocated) {
+            result = E_OUTOFMEMORY;
+        } else {
+            std::memcpy(allocated, cachedMixFormat_.data(), cachedMixFormat_.size());
+            *format = reinterpret_cast<WAVEFORMATEX*>(allocated);
+            result = S_OK;
+        }
+    } else {
+        result = AllocateSoftwareMixFormat(format);
+    }
     Trace(L"GetMixFormat", result);
     return result;
 }
@@ -687,7 +740,7 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetService(REFIID iid, void** 
                 result = E_OUTOFMEMORY;
             }
         } else if (pumpMode_ && iid == __uuidof(IAudioStreamVolume)) {
-            if (!pumpVolume_) pumpVolume_ = new (std::nothrow) PumpStreamVolume();
+            if (!pumpVolume_) pumpVolume_ = new (std::nothrow) PumpStreamVolume(pumpChannels_);
             if (pumpVolume_) {
                 pumpVolume_->AddRef();
                 *service = pumpVolume_;
@@ -819,9 +872,20 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetCurrentSharedModeEnginePeri
     UINT32 sampleRate{};
     {
         std::lock_guard lock(innerMutex_);
-        sampleRate = pumpSampleRate_ ? pumpSampleRate_ : kDefaultSoftwareSampleRate;
+        sampleRate = pumpSampleRate_
+            ? pumpSampleRate_
+            : (cachedMixSampleRate_ ? cachedMixSampleRate_ : kDefaultSoftwareSampleRate);
     }
-    const HRESULT result = AllocateSoftwareMixFormat(format, sampleRate);
+    HRESULT result = E_FAIL;
+    if (!cachedMixFormat_.empty() && sampleRate == cachedMixSampleRate_) {
+        auto* allocated = static_cast<BYTE*>(CoTaskMemAlloc(cachedMixFormat_.size()));
+        if (!allocated) return E_OUTOFMEMORY;
+        std::memcpy(allocated, cachedMixFormat_.data(), cachedMixFormat_.size());
+        *format = reinterpret_cast<WAVEFORMATEX*>(allocated);
+        result = S_OK;
+    } else {
+        result = AllocateSoftwareMixFormat(format, sampleRate);
+    }
     if (FAILED(result)) return result;
     *frames = SoftwareQuantumFrames(sampleRate);
     return S_OK;
