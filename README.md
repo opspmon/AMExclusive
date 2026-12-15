@@ -4,6 +4,12 @@
 
 # AMExclusive
 
+> [!NOTE]
+> **Fork 說明（`fix/hot-switch-exclusive`）**：此分支基於上游 **AMExclusive 1.91**，額外包含：
+> - 支援 Windows 版 Apple Music `1.7.3.57`（套件版 `1.1795.14598.0` x64）
+> - 播放中即時熱切換獨佔／共享模式（無需重新啟動或手動切歌）
+> - 設定介面、對話框與安裝程式繁體中文化
+
 ### Make Apple Music on Windows a “Pro” Hi-Fi Player
 
 <p align="left">
