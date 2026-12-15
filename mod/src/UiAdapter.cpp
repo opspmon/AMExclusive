@@ -886,28 +886,28 @@ void ApplyResamplingStatus(const Controls::ToggleSwitch& toggle) {
 }
 
 std::wstring OverrideHelp() {
-    return Localized(L"填写有效位数/容器位数（如 24/32），留空自动选择。下次打开歌曲时生效。",
+    return Localized(L"填寫有效位元數／容器位元數（如 24/32），留空自動選擇。下次開啟歌曲時生效。",
                      L"Enter valid bits/container bits (e.g. 24/32). Leave blank for automatic selection. Applies when the next song opens.");
 }
 
 std::wstring OverrideResultText(const OverrideAck& ack) {
     if (ack.result == S_OK)
-        return Localized(L"已保存，下次打开歌曲时生效。", L"Saved. Applies when the next song opens.");
+        return Localized(L"已儲存，下次開啟歌曲時生效。", L"Saved. Applies when the next song opens.");
     if (ack.result == AUDCLNT_E_UNSUPPORTED_FORMAT) {
         if (!ack.rate)
-            return Localized(L"未保存，当前设备不支持此独占输出格式。",
+            return Localized(L"未儲存，目前裝置不支援此獨佔輸出格式。",
                              L"Not saved. This device does not support that exclusive format.");
         const auto rate = std::to_wstring(ack.rate);
-        return Localized(L"未保存，当前设备在 " + rate + L" Hz 下不支持此独占输出格式。",
+        return Localized(L"未儲存，目前裝置在 " + rate + L" Hz 下不支援此獨佔輸出格式。",
                          L"Not saved. This device does not support that exclusive format at " + rate + L" Hz.");
     }
     if (ack.result == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT))
-        return Localized(L"保存失败，无法写入设置。", L"Could not write the settings file.");
+        return Localized(L"儲存失敗，無法寫入設定。", L"Could not write the settings file.");
     if (ack.result == HRESULT_FROM_WIN32(ERROR_RETRY))
-        return Localized(L"播放状态已更改，请重新确认。", L"Playback changed. Please apply again.");
+        return Localized(L"播放狀態已變更，請重新套用。", L"Playback changed. Please apply again.");
     if (ack.result == E_PENDING)
-        return Localized(L"未收到保存确认，请重试。", L"Save not confirmed. Please try again.");
-    return Localized(L"未保存，无法检查当前播放设备，请重试。",
+        return Localized(L"未收到儲存確認，請重試。", L"Save not confirmed. Please try again.");
+    return Localized(L"未儲存，無法檢查目前播放裝置，請重試。",
                      L"Not saved. Could not check the current playback device. Please try again.");
 }
 
@@ -929,9 +929,9 @@ struct OverrideEditor {
         const auto code = ammod::audio::ParseOutputOverride(bits, {text.c_str(), text.size()});
         if (!code) {
             label.Text(bits == 16
-                ? Localized(L"请输入 16/16、16/24、16/32、24/24、24/32、32/32 或留空。",
+                ? Localized(L"請輸入 16/16、16/24、16/32、24/24、24/32、32/32 或留空。",
                             L"Enter 16/16, 16/24, 16/32, 24/24, 24/32, 32/32 or leave blank.")
-                : Localized(L"请输入 24/24、24/32、32/32 或留空。",
+                : Localized(L"請輸入 24/24、24/32、32/32 或留空。",
                             L"Enter 24/24, 24/32, 32/32 or leave blank."));
             return;
         }
@@ -945,14 +945,14 @@ struct OverrideEditor {
             g_overrideAcks[bits == 16 ? 0 : 1] = OverrideAck{request};
         }
         if (!TrySendConnectedMessage(message)) {
-            label.Text(Localized(L"未连接到独占音频组件，请重试。",
+            label.Text(Localized(L"未連線至獨佔音訊元件，請重試。",
                                  L"Audio service disconnected. Please try again."));
             return;
         }
         deadline = GetTickCount64() + 8000;
         box.IsEnabled(false);
         button.IsEnabled(false);
-        label.Text(Localized(L"正在保存…", L"Saving…"));
+        label.Text(Localized(L"正在儲存…", L"Saving…"));
     }
 
     void Refresh() {
@@ -1951,7 +1951,7 @@ Controls::Border CreateInputCard(const Controls::Border& card, const wchar_t* na
 Controls::Border CreateOutputOverrideCard(const Controls::Border& card,
     const std::vector<Controls::TextBlock>& nativeText, std::uint16_t bits) {
     const auto name = std::to_wstring(bits) +
-        Localized(L"bit 歌曲输出位深覆写", L"-bit song output depth override");
+        Localized(L"-bit 歌曲輸出位元深度覆寫", L"-bit song output depth override");
     Controls::TextBlock title;
     title.Text(name);
     title.TextWrapping(Xaml::TextWrapping::Wrap);
@@ -1970,11 +1970,11 @@ Controls::Border CreateOutputOverrideCard(const Controls::Border& card,
     input.Width(96.0);
     input.TextAlignment(Xaml::TextAlignment::Right);
     input.VerticalAlignment(Xaml::VerticalAlignment::Center);
-    input.PlaceholderText(Localized(L"自动", L"Auto"));
+    input.PlaceholderText(Localized(L"自動", L"Auto"));
     Automation::AutomationProperties::SetName(input, name);
     Automation::AutomationProperties::SetHelpText(input, OverrideHelp());
     Controls::Button apply;
-    apply.Content(box_value(Localized(L"确定", L"Apply")));
+    apply.Content(box_value(Localized(L"套用", L"Apply")));
     apply.MinWidth(72.0);
     apply.VerticalAlignment(Xaml::VerticalAlignment::Center);
     auto editor = std::make_shared<OverrideEditor>();
