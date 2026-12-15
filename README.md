@@ -5,10 +5,14 @@
 # AMExclusive
 
 > [!NOTE]
-> **Fork 說明（`fix/hot-switch-exclusive`）**：此分支基於上游 **AMExclusive 1.91**，額外包含：
-> - 支援 Windows 版 Apple Music `1.7.3.57`（套件版 `1.1795.14598.0` x64）
-> - 播放中即時熱切換獨佔／共享模式（無需重新啟動或手動切歌）
-> - 設定介面、對話框與安裝程式繁體中文化
+> **Fork 說明（`fix/hot-switch-exclusive`）**
+>
+> 此分支基於上游 **AMExclusive 1.91 Nocturne**，額外整合以下改動：
+> - **支援 Apple Music `1.7.3.57`（套件版 `1.1795.14598.0` x64）**：補齊新版 `AMP.Services`（`IPlayer` / `INowPlayingItem`）介面 ID 與 vtable、`CoreMedia.dll` 無損音質鎖位址，以及 `AMPLibraryAgent.exe` 本地檔 Seek 偏移。
+> - **獨佔／共享模式即時熱切換**：播放中切換獨佔與共享模式時，透過原生 `SetPositionAsync` 自動重綁音訊管線，免重開 App 或手動切歌；暫停狀態下切換會延後至恢復播放時生效，並修正獨佔切回共享可能卡頓 15 秒的問題。
+> - **繁體中文化**：設定頁卡片（含 1.91 新增的 16-bit／24-bit 輸出位元深度覆寫）、提示訊息、對話框與安裝程式均已在地化為台灣繁體中文。
+>
+> **自行編譯**：需安裝 Visual Studio Build Tools（MSVC x64）與 Windows SDK，執行 `powershell -ExecutionPolicy Bypass -File mod\scripts\Build-Mod.ps1 -Configuration Release` 即可產生單檔安裝程式 `AMExclusive-Setup.exe`。
 
 ### Make Apple Music on Windows a “Pro” Hi-Fi Player
 
